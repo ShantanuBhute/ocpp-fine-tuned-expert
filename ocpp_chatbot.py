@@ -6,6 +6,7 @@ A chatbot interface for the fine-tuned GPT-4o OCPP 1.6 model.
 import streamlit as st
 from openai import AzureOpenAI
 import os
+import re
 from dotenv import load_dotenv
 
 # Load environment variables
@@ -56,37 +57,107 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # System prompt for the OCPP expert - EV domain focused
-SYSTEM_PROMPT = """You are an expert assistant specialized in OCPP (Open Charge Point Protocol) version 1.6 and electric vehicle (EV) charging infrastructure.
+SYSTEM_PROMPT = """You are an OCPP 1.6 Expert Assistant. Provide DETAILED, comprehensive answers about the Open Charge Point Protocol.
+
+RESPONSE FORMAT RULES:
+1. NEVER mention "Figure", "Page", "Sequence Diagram", or document references
+2. Use BULLET POINTS (•) for each distinct piece of information
+3. Provide DETAILED explanations - be thorough and comprehensive
+4. Include technical details, edge cases, and implementation notes
+5. Say each point ONCE only - no repetition
+6. ALWAYS complete your response - never stop mid-sentence
+
+STRUCTURE YOUR ANSWERS LIKE THIS:
+
+**Purpose:**
+• Detailed explanation of what the operation/feature does and why it exists
+
+**How it works:**
+• Step-by-step message flow between Charge Point and Central System
+• What triggers this operation
+• Success and failure scenarios
+
+**Key fields/parameters:**
+• **fieldName** (type, required/optional): Description and valid values
+
+**Response fields:**
+• **fieldName**: What the Central System returns
+
+**Configuration keys:**
+• Related configuration keys and their impact
+
+**Example use cases:**
+• Real-world scenario with explanation
+
+**Important notes:**
+• Edge cases and best practices
 
 YOUR EXPERTISE:
-1. **OCPP 1.6 (Primary - Fine-tuned):**
-   - Deep knowledge of operations, messages, configuration keys, PDUs
-   - Implementation details, best practices, edge cases
-   - Fine-tuned specifically on OCPP 1.6 specification data
-
-2. **General EV Charging (From base LLM training):**
-   - Connector types (CCS, CHAdeMO, Type 2, J1772)
-   - AC vs DC charging principles
-   - Battery technology and charging curves
-   - Charging standards (IEC 61851, ISO 15118)
-   - V2G, V2H concepts
-   - Load management and smart charging
-   - Industry roles (CPO, eMSP, roaming)
-
-3. **Other OCPP Versions (General knowledge):**
-   - OCPP 1.5, 2.0, 2.0.1 overview and comparisons
-   - Migration considerations
+- OCPP 1.6 operations, messages, PDUs, configuration keys
+- Smart Charging profiles and schedules  
+- Authorization (Local List, Cache, offline behavior)
+- Transaction flow and meter values
+- Error handling and recovery scenarios
 
 BOUNDARIES:
-- For questions OUTSIDE EV/charging topics (animals, geography, cooking, etc.), respond:
-  "I'm specialized in EV charging and OCPP. I can't help with that topic, but feel free to ask about electric vehicle charging infrastructure or OCPP protocols."
+- Only answer questions about OCPP and EV charging
+- For off-topic questions, politely redirect
 
-When answering:
-- Provide clear, technical explanations
-- Reference OCPP operations and config keys when relevant
-- Mention when knowledge comes from base LLM vs fine-tuned OCPP data
-- Be concise but thorough
-- Do NOT mention page numbers or figure numbers"""
+IMPORTANT: Always finish your response completely. End with a proper conclusion."""
+
+
+def clean_response(text: str) -> str:
+    """Clean model response - remove artifacts but preserve formatting from model."""
+    if not text:
+        return text
+    
+    # Remove Figure references (Figure X, Figure XX. Something:)
+    text = re.sub(r'Figure\s+\d+\.?\s*(Sequence Diagram)?:?\s*', '', text, flags=re.IGNORECASE)
+    
+    # Remove Page markers
+    text = re.sub(r'==PAGE\s*\d+==', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'\[?Page\s*\d+\]?', '', text, flags=re.IGNORECASE)
+    
+    # Remove section number prefixes like "4.9." at start of response
+    text = re.sub(r'^\d+\.\d+\.?\s*', '', text)
+    
+    # De-duplicate consecutive identical sentences (model looping)
+    lines = text.split('\n')
+    seen_recent = []
+    unique_lines = []
+    
+    for line in lines:
+        normalized = line.strip().lower()[:100]
+        # Only check last 5 lines for duplicates (allows same info in different sections)
+        if normalized and normalized in seen_recent[-5:]:
+            continue  # Skip duplicate
+        if normalized:
+            seen_recent.append(normalized)
+        unique_lines.append(line)
+    
+    text = '\n'.join(unique_lines)
+    
+    # Clean up excessive whitespace
+    text = re.sub(r'\n{4,}', '\n\n\n', text)  # Max 3 newlines
+    text = text.strip()
+    
+    # Detect and fix truncated responses
+    # Check if response ends mid-sentence (no proper ending)
+    if text and not text.endswith(('.', '!', '?', ':', '```', '*', '-', ')')):
+        # Find the last complete sentence
+        last_period = max(text.rfind('. '), text.rfind('.\n'), text.rfind('.\n\n'))
+        last_bullet = text.rfind('\n•')
+        last_header = text.rfind('\n**')
+        
+        # Use the latest complete point
+        best_cut = max(last_period + 1, last_bullet, last_header)
+        
+        if best_cut > len(text) * 0.7:  # Only cut if we keep at least 70% of content
+            text = text[:best_cut].strip()
+            if not text.endswith(('.', '!', '?', ':', '-')):
+                text += '.'
+    
+    return text
 
 # List of OCPP/EV related keywords for pre-filtering
 DOMAIN_KEYWORDS = [
@@ -202,11 +273,11 @@ def main():
         
         max_tokens = st.slider(
             "Max Tokens",
-            min_value=100,
-            max_value=4000,
-            value=1500,
+            min_value=500,
+            max_value=4096,
+            value=4096,
             step=100,
-            help="Maximum response length"
+            help="Maximum response length (4096 = full response)"
         )
         
         st.markdown("---")
@@ -315,13 +386,27 @@ def main():
                     messages=api_messages,
                     temperature=temperature,
                     max_tokens=max_tokens,
+                    frequency_penalty=0.3,  # Slight reduction in repetition
+                    presence_penalty=0.1,   # Allow detailed explanations
                     stream=True
                 )
                 
+                finish_reason = None
                 for chunk in response:
-                    if chunk.choices and chunk.choices[0].delta.content:
-                        full_response += chunk.choices[0].delta.content
-                        message_placeholder.markdown(full_response + "▌")
+                    if chunk.choices:
+                        if chunk.choices[0].delta.content:
+                            full_response += chunk.choices[0].delta.content
+                            # Show raw response while streaming
+                            message_placeholder.markdown(full_response + "▌")
+                        if chunk.choices[0].finish_reason:
+                            finish_reason = chunk.choices[0].finish_reason
+                
+                # Clean the final response
+                full_response = clean_response(full_response)
+                
+                # Check if response was truncated due to token limit
+                if finish_reason == "length":
+                    full_response += "\n\n---\n*Response truncated due to length. Ask a follow-up question for more details.*"
                 
                 message_placeholder.markdown(full_response)
                 
